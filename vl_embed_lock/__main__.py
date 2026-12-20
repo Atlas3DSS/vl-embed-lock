@@ -1,4 +1,4 @@
-"""Allow running via `python3 -m vl_embed_lock`."""
+"""Module entry point enabling `python3 -m vl_embed_lock`."""
 
 from .cli import main
 

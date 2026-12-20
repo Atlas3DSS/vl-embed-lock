@@ -1,0 +1,5 @@
+# vl-embed-lock has zero required third-party runtime dependencies.
+# Core library, CLI, and unit tests run on the Python >=3.10 standard library.
+#
+# Optional acceleration for vectorized batch cosine search in query_ledger():
+# numpy>=1.24.0,<3.0.0

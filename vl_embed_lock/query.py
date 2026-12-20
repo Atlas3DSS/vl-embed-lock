@@ -1,4 +1,4 @@
-"""Exact structured metadata prefiltering + single-space cosine search."""
+"""Exact structured metadata prefiltering and single-space cosine search."""
 
 from __future__ import annotations
 
@@ -8,21 +8,38 @@ from pathlib import Path
 from typing import Any
 
 from .audit import verify_ledger
-from .canonical import CanonicalJSONError, canonical_json_dumps, strict_json_loads
-from .ledger import (
-    DEFAULT_NORM_EPS,
-    LedgerError,
-    open_connection,
+from .canonical import (
+    CanonicalJSONError,
+    canonical_json_dumps,
+    strict_json_loads,
 )
-from .npy_io import cosine_similarity, l2_norm, pack_f32_vector, unpack_f32_vector
+from .ledger import DEFAULT_NORM_EPS, LedgerError, open_connection
+from .npy_io import (
+    cosine_similarity,
+    l2_norm,
+    pack_f32_vector,
+    unpack_f32_vector,
+)
 
 
 class QueryAlignmentError(LedgerError):
-    """Raised when querying across mixed embedder spaces or an unverified/invalid space."""
+    """Raised when querying across mixed or unverified embedder spaces."""
 
 
 @dataclass(frozen=True)
 class QueryHit:
+    """Single ranked cosine similarity match returned by ``query_ledger``.
+
+    Attributes:
+        rank: 1-based rank position within the returned result list.
+        score: Cosine similarity between query vector and row vector.
+        seq: Monotonic ledger receipt sequence number.
+        receipt_id: Immutable receipt hash identifier.
+        blob_sha256: SHA-256 digest of the matched blob bytes.
+        source_path: Logical relative source path recorded at ingestion.
+        metadata: Decoded canonical metadata dictionary for the matched row.
+    """
+
     rank: int
     score: float
     seq: int
@@ -32,6 +49,11 @@ class QueryHit:
     metadata: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this hit to a JSON-ready dictionary.
+
+        Returns:
+            Dictionary representation with ``score`` rounded to 8 decimals.
+        """
         return {
             "blob_sha256": self.blob_sha256,
             "metadata": self.metadata,
@@ -45,6 +67,17 @@ class QueryHit:
 
 @dataclass(frozen=True)
 class QueryResult:
+    """Structured result of an exact prefiltered single-space cosine query.
+
+    Attributes:
+        embedder_fingerprint_id: Active verified embedder space identifier.
+        total_space_rows: Total receipt count inside the queried space.
+        prefilter_matched_rows: Rows passing exact metadata filters before
+            scoring.
+        filters: Exact metadata filter mapping applied to the query.
+        hits: Ordered tuple of top-k ``QueryHit`` results.
+    """
+
     embedder_fingerprint_id: str
     total_space_rows: int
     prefilter_matched_rows: int
@@ -52,6 +85,11 @@ class QueryResult:
     hits: tuple[QueryHit, ...]
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this query result to a JSON-ready dictionary.
+
+        Returns:
+            Dictionary containing space metadata, counts, filters, and hits.
+        """
         return {
             "embedder_fingerprint_id": self.embedder_fingerprint_id,
             "filters": self.filters,
@@ -63,7 +101,18 @@ class QueryResult:
 
 
 def _strict_equals(actual: Any, expected: Any) -> bool:
-    """Type-strict equality so Python bool True never matches int 1."""
+    """Compare two JSON values with strict Python type equality.
+
+    Prevents ``bool`` ``True`` from matching ``int`` ``1`` or ``False`` from
+    matching ``0``.
+
+    Args:
+        actual: Metadata value extracted from a ledger row.
+        expected: Target filter value.
+
+    Returns:
+        ``True`` if both values share the same exact Python type and value.
+    """
     if type(actual) is not type(expected):
         return False
     if isinstance(actual, dict):
@@ -77,7 +126,18 @@ def _strict_equals(actual: Any, expected: Any) -> bool:
     return bool(actual == expected)
 
 
-def _matches_exact_filters(metadata: dict[str, Any], filters: dict[str, Any]) -> bool:
+def _matches_exact_filters(
+    metadata: dict[str, Any], filters: dict[str, Any]
+) -> bool:
+    """Check whether ``metadata`` matches every exact key/value in ``filters``.
+
+    Args:
+        metadata: Decoded row metadata dictionary.
+        filters: Required top-level key/value pairs.
+
+    Returns:
+        ``True`` when all filter keys exist and strictly equal their values.
+    """
     for key, expected_val in filters.items():
         if key not in metadata:
             return False
@@ -86,13 +146,33 @@ def _matches_exact_filters(metadata: dict[str, Any], filters: dict[str, Any]) ->
     return True
 
 
-def _validate_query_vector(query_vector: Any, expected_dim: int) -> tuple[float, ...]:
+def _validate_query_vector(
+    query_vector: Any, expected_dim: int
+) -> tuple[float, ...]:
+    """Validate and float32-normalize a query vector against embedder dim.
+
+    Args:
+        query_vector: 1D numeric sequence or optional ``numpy.ndarray``.
+        expected_dim: Dimensionality declared by the active embedder space.
+
+    Returns:
+        Unpacked IEEE-754 float32 tuple for scoring.
+
+    Raises:
+        QueryAlignmentError: If dimension mismatches, values are non-finite or
+            non-numeric, or the L2 norm is at or below ``DEFAULT_NORM_EPS``.
+    """
     if hasattr(query_vector, "tolist") and not isinstance(
         query_vector, (list, tuple, bytes, bytearray)
     ):
         query_vector = query_vector.tolist()
-    if isinstance(query_vector, (str, bytes, bytearray)) or not hasattr(query_vector, "__len__"):
-        raise QueryAlignmentError("VECTOR_DIM_MISMATCH", "query_vector must be a 1D numeric sequence")
+    if isinstance(query_vector, (str, bytes, bytearray)) or not hasattr(
+        query_vector, "__len__"
+    ):
+        raise QueryAlignmentError(
+            "VECTOR_DIM_MISMATCH",
+            "query_vector must be a 1D numeric sequence",
+        )
     vals = list(query_vector)
     if len(vals) != expected_dim:
         raise QueryAlignmentError(
@@ -100,7 +180,11 @@ def _validate_query_vector(query_vector: Any, expected_dim: int) -> tuple[float,
             f"query_vector dim {len(vals)} != embedder dim {expected_dim}",
         )
     for idx, v in enumerate(vals):
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        if (
+            isinstance(v, bool)
+            or not isinstance(v, (int, float))
+            or not math.isfinite(float(v))
+        ):
             raise QueryAlignmentError(
                 "VECTOR_NAN_INF",
                 f"query_vector contains invalid element at index {idx}: {v!r}",
@@ -110,7 +194,9 @@ def _validate_query_vector(query_vector: Any, expected_dim: int) -> tuple[float,
     except ValueError as exc:
         raise QueryAlignmentError("VECTOR_NAN_INF", str(exc)) from exc
     if l2_norm(unpacked) <= DEFAULT_NORM_EPS:
-        raise QueryAlignmentError("VECTOR_ZERO_NORM", "query_vector has zero L2 norm")
+        raise QueryAlignmentError(
+            "VECTOR_ZERO_NORM", "query_vector has zero L2 norm"
+        )
     return unpacked
 
 
@@ -120,6 +206,19 @@ def _batch_cosine_scores(
     *,
     use_numpy: bool = True,
 ) -> list[float]:
+    """Compute cosine similarities between ``query`` and ``<f4`` row blobs.
+
+    Uses optional ``numpy`` matrix multiplication when installed and enabled;
+    falls back transparently to pure-stdlib ``cosine_similarity``.
+
+    Args:
+        query: Validated float32 query vector tuple.
+        candidate_blobs: List of raw little-endian ``<f4`` vector byte rows.
+        use_numpy: Whether to attempt optional NumPy acceleration.
+
+    Returns:
+        Cosine similarity scores aligned with ``candidate_blobs``.
+    """
     if not candidate_blobs:
         return []
     if use_numpy:
@@ -128,15 +227,20 @@ def _batch_cosine_scores(
 
             q = np.asarray(query, dtype=np.float32)
             q_norm = float(np.linalg.norm(q))
-            mat = np.frombuffer(b"".join(candidate_blobs), dtype="<f4").reshape(
-                len(candidate_blobs), len(query)
-            )
+            mat = np.frombuffer(
+                b"".join(candidate_blobs), dtype="<f4"
+            ).reshape(len(candidate_blobs), len(query))
             norms = np.linalg.norm(mat, axis=1)
             dots = mat @ q
-            return [float(d / (n * q_norm)) for d, n in zip(dots.tolist(), norms.tolist())]
+            return [
+                float(d / (n * q_norm))
+                for d, n in zip(dots.tolist(), norms.tolist())
+            ]
         except ImportError:
             pass
-    return [cosine_similarity(query, unpack_f32_vector(b)) for b in candidate_blobs]
+    return [
+        cosine_similarity(query, unpack_f32_vector(b)) for b in candidate_blobs
+    ]
 
 
 def query_ledger(
@@ -149,10 +253,29 @@ def query_ledger(
     verify_first: bool = True,
     use_numpy: bool = True,
 ) -> QueryResult:
-    """Exact metadata prefilter followed by single-space cosine search.
+    """Run exact metadata prefiltering followed by single-space cosine search.
 
-    Fails closed with UNALIGNED_MIXED_FINGERPRINTS when multiple embedder spaces exist
-    and no explicit fingerprint is selected.
+    Fails closed with ``UNALIGNED_MIXED_FINGERPRINTS`` when multiple embedder
+    spaces exist and no explicit ``fingerprint`` is selected.
+
+    Args:
+        ledger_path: Path to the SQLite embedding ledger.
+        query_vector: 1D numeric sequence or optional ``numpy.ndarray``.
+        filters: Optional exact top-level metadata key/value filter dict.
+        fingerprint: Optional embedder fingerprint ID to isolate. Required when
+            the ledger holds more than one embedder space.
+        top_k: Maximum number of ranked hits to return. Must be positive.
+        verify_first: If ``True``, run ``verify_ledger`` before querying.
+        use_numpy: If ``True``, accelerate scoring with optional ``numpy``.
+
+    Returns:
+        ``QueryResult`` with deterministically ranked ``QueryHit`` entries.
+
+    Raises:
+        ValueError: If ``top_k <= 0``.
+        CanonicalJSONError: If ``filters`` is not a strict canonical JSON dict.
+        QueryAlignmentError: If ledger verification fails, spaces are mixed,
+            ``fingerprint`` is unregistered, or ``query_vector`` is invalid.
     """
     if top_k <= 0:
         raise ValueError(f"top_k must be positive, got {top_k}")
@@ -173,7 +296,8 @@ def query_ledger(
             allow_mixed_fingerprints=(fingerprint is not None),
             check_metadata_schema=False,
         )
-        # Distinguish mixed-fingerprint error cleanly as UNALIGNED_MIXED_FINGERPRINTS.
+        # Distinguish mixed-fingerprint error cleanly as
+        # UNALIGNED_MIXED_FINGERPRINTS.
         if not report.passed:
             if (
                 fingerprint is None
@@ -182,17 +306,20 @@ def query_ledger(
             ):
                 raise QueryAlignmentError(
                     "UNALIGNED_MIXED_FINGERPRINTS",
-                    f"cannot query across {len(report.embedder_fingerprints)} mixed embedder spaces "
-                    "without explicit fingerprint selection",
+                    f"cannot query across {len(report.embedder_fingerprints)} "
+                    "mixed embedder spaces without explicit fingerprint "
+                    "selection",
                 )
             raise QueryAlignmentError(
                 report.codes[0] if report.codes else "LEDGER_INVALID",
-                f"refusing query against unverified ledger (status={report.status}: {','.join(report.codes)})",
+                "refusing query against unverified ledger "
+                f"(status={report.status}: {','.join(report.codes)})",
             )
 
     with open_connection(ledger_path, readonly=True) as conn:
         fp_rows = conn.execute(
-            "SELECT DISTINCT embedder_fingerprint_id FROM receipts ORDER BY embedder_fingerprint_id ASC;"
+            "SELECT DISTINCT embedder_fingerprint_id FROM receipts "
+            "ORDER BY embedder_fingerprint_id ASC;"
         ).fetchall()
         distinct_fps = [str(r[0]) for r in fp_rows]
 
@@ -200,8 +327,8 @@ def query_ledger(
             if len(distinct_fps) > 1:
                 raise QueryAlignmentError(
                     "UNALIGNED_MIXED_FINGERPRINTS",
-                    f"cannot query across {len(distinct_fps)} mixed embedder spaces "
-                    "without explicit fingerprint selection",
+                    f"cannot query across {len(distinct_fps)} mixed embedder "
+                    "spaces without explicit fingerprint selection",
                 )
             if len(distinct_fps) == 0:
                 return QueryResult(
@@ -229,16 +356,18 @@ def query_ledger(
 
         # Count total rows in this single verified embedder space.
         total_row = conn.execute(
-            "SELECT COUNT(*) FROM receipts WHERE embedder_fingerprint_id = ?;",
+            "SELECT COUNT(*) FROM receipts "
+            "WHERE embedder_fingerprint_id = ?;",
             (active_fp,),
         ).fetchone()
         total_space_rows = int(total_row[0])
 
-        # Structured metadata prefilter in SQLite (first stage) + strict typed verification (second stage).
+        # Structured metadata prefilter in SQLite (stage 1) followed by
+        # strict Python type verification (stage 2).
         where_clauses = ["r.embedder_fingerprint_id = ?"]
         params: list[Any] = [active_fp]
         for key, val in sorted(clean_filters.items()):
-            # SQLite json_extract path with double-quoted key escapes quotes safely.
+            # Double-quoted SQLite json_extract path escapes quotes safely.
             escaped_key = key.replace('"', '""')
             json_path = f'$."{escaped_key}"'
             if val is None:
@@ -253,15 +382,19 @@ def query_ledger(
                 params.append(json_path)
                 params.append(val)
             else:
-                # Complex list/object filter: require key existence in SQLite, exact match in Python.
-                where_clauses.append("json_type(m.canonical_json, ?) IS NOT NULL")
+                # Complex list/object filter: require key existence in SQLite,
+                # exact typed match in Python.
+                where_clauses.append(
+                    "json_type(m.canonical_json, ?) IS NOT NULL"
+                )
                 params.append(json_path)
 
         sql = (
-            "SELECT r.seq, r.receipt_id, r.blob_sha256, r.source_path, r.vector_blob, "
-            "m.canonical_json AS meta_json "
+            "SELECT r.seq, r.receipt_id, r.blob_sha256, r.source_path, "
+            "r.vector_blob, m.canonical_json AS meta_json "
             "FROM receipts r "
-            "JOIN metadata_records m ON m.metadata_sha256 = r.metadata_sha256 "
+            "JOIN metadata_records m "
+            "ON m.metadata_sha256 = r.metadata_sha256 "
             f"WHERE {' AND '.join(where_clauses)} "
             "ORDER BY r.seq ASC;"
         )
@@ -271,7 +404,9 @@ def query_ledger(
     matched_rows: list[tuple[Any, dict[str, Any]]] = []
     for row in candidate_rows:
         meta_obj = strict_json_loads(str(row["meta_json"]))
-        if not clean_filters or _matches_exact_filters(meta_obj, clean_filters):
+        if not clean_filters or _matches_exact_filters(
+            meta_obj, clean_filters
+        ):
             matched_rows.append((row, meta_obj))
 
     candidate_blobs = [bytes(r["vector_blob"]) for r, _ in matched_rows]

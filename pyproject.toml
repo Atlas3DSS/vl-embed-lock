@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0,<81.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "vl-embed-lock"
 version = "0.1.0"
 description = "Atomic content-addressed ledger, 0.1s drift bisector, and commit-or-keep snapshot lock for image and multimodal embeddings + metadata."
 readme = "README.md"
-license = {text = "MIT"}
+license = {file = "LICENSE"}
 requires-python = ">=3.10"
 authors = [
     {name = "Atlas 3DSS"}
@@ -25,7 +25,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -36,7 +35,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-numpy = ["numpy>=1.24"]
+numpy = ["numpy>=1.24.0,<3.0.0"]
 
 [project.scripts]
 vl-embed = "vl_embed_lock.cli:main"

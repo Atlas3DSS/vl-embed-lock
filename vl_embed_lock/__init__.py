@@ -1,6 +1,18 @@
-"""vl-embed-lock: atomic content-addressed ledger, drift bisector, and snapshot lock."""
+"""Atomic content-addressed ledger, drift bisector, and snapshot lock.
 
-from .audit import AuditFinding, AuditReport, audit_workspace, diff_snapshots, verify_ledger
+Exports the public Python API for canonical hashing, strict RFC-8259 JSON,
+append-only SQLite WAL ledgers, fail-closed integrity and workspace audits,
+pure-stdlib NumPy `.npy` v1.0 serialization, monotonic snapshot export and
+rollback, and single-space prefiltered cosine search.
+"""
+
+from .audit import (
+    AuditFinding,
+    AuditReport,
+    audit_workspace,
+    diff_snapshots,
+    verify_ledger,
+)
 from .canonical import (
     ALLOWED_MODALITIES,
     CanonicalJSONError,
